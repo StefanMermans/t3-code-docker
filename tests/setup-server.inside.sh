@@ -39,7 +39,7 @@ create_repository() {
     git init -q --bare -b master "$REPO"
     git init -q -b master "$seed"
     mkdir "$seed/bin"
-    cp /src/bin/deploy "$seed/bin/deploy"
+    cp /src/bin/deploy /src/bin/migrate-home "$seed/bin/"
     git -C "$seed" add -A
     git -C "$seed" -c user.name=test -c user.email=test@example.com commit -q -m first
     git -C "$seed" push -q "$REPO" master
@@ -67,6 +67,7 @@ install_fake_docker() {
 #!/bin/sh
 echo "$*" >> /tmp/docker-calls
 case "$*" in
+    "compose config"*) echo '{"name":"t3-code-test"}' ;;
     "compose ps"*) echo healthy ;;
 esac
 EOF
@@ -189,7 +190,8 @@ ssh-keygen -A >/dev/null
 /usr/sbin/sshd
 printf 'homeserver %s\n' "$(cut -d' ' -f1,2 /etc/ssh/ssh_host_ed25519_key.pub)" > /tmp/pinned-host
 status=0
-ssh_as_ci /tmp/pinned-host "$(git -C "$REPO" rev-parse master)" >/dev/null 2>&1 || status=$?
+commit=$(runuser -u deployer -- git -C "$REPO" rev-parse master)
+ssh_as_ci /tmp/pinned-host "$commit" >/dev/null 2>&1 || status=$?
 assert_eq "connects with the workflow's flags and deploys" 0 "$status"
 assert_contains "the deploy reaches docker" "$(docker_calls)" "compose build --pull"
 
@@ -205,7 +207,7 @@ echo "the workflow refuses a server with the wrong host key"
 ssh-keygen -q -t ed25519 -N '' -f /tmp/other-host
 printf 'homeserver %s\n' "$(cut -d' ' -f1,2 /tmp/other-host.pub)" > /tmp/wrong-host
 status=0
-ssh_as_ci /tmp/wrong-host "$(git -C "$REPO" rev-parse master)" >/dev/null 2>&1 || status=$?
+ssh_as_ci /tmp/wrong-host "$commit" >/dev/null 2>&1 || status=$?
 assert_eq "connection fails" 255 "$status"
 assert_eq "nothing is deployed" "" "$(docker_calls)"
 

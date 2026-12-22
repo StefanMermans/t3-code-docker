@@ -2,5 +2,8 @@
 services:
   t3:
     container_name: t3-code-test
+    # Start on a known release. After an in-place update this must be ignored.
+    environment:
+      T3CODE_VERSION: "0.1.16"
     ports: !override
       - "127.0.0.1:37730:3773"

@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+#
+# Move from the original four volumes to home and workspace. Run after building
+# the new image and before replacing the old container.
+set -euo pipefail
+
+project=$(docker compose config --format json | jq -er .name)
+userdata="${project}_userdata"
+worktrees="${project}_worktrees"
+volumes=$(docker volume ls --format '{{.Name}}')
+if ! grep -Fxq -e "$userdata" -e "$worktrees" <<< "$volumes"; then
+    exit 0
+fi
+
+# Check before stopping the service. Keeping the original volumes for recovery
+# must not cause another copy or restart on every deploy.
+state=$(docker compose run --rm --no-deps -T --entrypoint /bin/sh t3 -ec '
+    if [ -f ~/.t3/.migrated ]; then
+        echo migrated
+    elif [ -e ~/.t3 ] || [ -L ~/.t3 ]; then
+        echo "Both ~/.t3 and legacy volumes exist. Refusing to overwrite either." >&2
+        exit 1
+    else
+        echo pending
+    fi
+')
+if [ "$state" = migrated ]; then
+    exit 0
+fi
+[ "$state" = pending ] || exit 1
+
+# A missing source would otherwise be silently created as an empty volume.
+docker volume inspect "$userdata" "$worktrees" >/dev/null
+docker compose stop t3
+
+# Copy as t3 with the originals mounted read-only. Publish both directories
+# and the completion marker in a single rename, even after an interrupted copy.
+docker compose run --rm --no-deps -T --entrypoint /bin/sh \
+    -v "$userdata:/legacy/userdata:ro" -v "$worktrees:/legacy/worktrees:ro" t3 -es <<'EOF'
+PATH=/usr/bin:/bin
+stage=$(mktemp -d "$HOME/.t3-migration.XXXXXX")
+trap 'rm -rf "$stage"' EXIT
+cp -a /legacy/userdata /legacy/worktrees "$stage/"
+touch "$stage/.migrated"
+mv -T "$stage" "$HOME/.t3"
+EOF

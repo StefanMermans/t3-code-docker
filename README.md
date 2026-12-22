@@ -3,27 +3,35 @@
 [T3 Code](https://t3.codes) in a container, deployed to the home server on every
 merge to `master` and reachable from the tailnet only.
 
+The image provides Ubuntu, Git, SSH, curl and an unprivileged user. On first
+start, `bin/start` downloads the current stable T3 Code release as that user.
+After that it runs `~/.local/bin/t3` directly. Rebuilding the sandbox keeps the
+installed version. Install Codex and any other agents you want inside the container.
+
 ## Layout
 
 ```text
-Dockerfile        the image, with pinned T3 Code and Codex versions
-compose.yml       how it runs: port, volumes
-bin/deploy        pull, build, restart; what CI triggers on the server
+Dockerfile        base system and sandbox user
+compose.yml       port, security settings and volumes
+bin/start         install T3 Code if missing, then run it
+bin/deploy        pull, build, migrate and start on the server
+bin/migrate-home  one-time copy from the original volumes
 bin/setup-server  one-time server setup (root, re-runnable)
-bin/test          shellcheck and every test; what CI runs
-tests/            script tests and a real upgrade of the real image
+bin/test          shellcheck and every test run by CI
+tests/            script, migration and runtime upgrade tests
 ```
 
 ## How a deploy works
 
 1. A pull request or a merge to `master` runs shellcheck and the tests. The tests
-   build the image, boot it, and upgrade it in place from the previous release.
+   build the image, start T3 Code, install Codex, update T3 Code and replace the
+   container to verify both installations survive.
 2. On `master`, CI then connects as `deployer` and names the commit it tested. Its
    key can only run `bin/deploy`, whatever command is requested.
 3. `bin/deploy` stops if the checkout was edited or committed to on the server. If
    `master` has moved on from the tested commit, it deploys nothing and leaves that
-   to the newer merge's run. Otherwise it pulls, builds, and runs
-   `docker compose up -d --wait`.
+   to the newer merge's run. Otherwise it pulls, builds, checks for legacy volumes
+   and runs `docker compose up -d --wait` with a five-minute deadline.
 
 So only a commit that passed the checks goes live. If the newest merge fails them,
 the container stays on what it was running until `master` is fixed.
@@ -32,7 +40,8 @@ The image is built on the server, so there is no registry to manage. If the buil
 fails, the old container keeps running. If the new container never becomes healthy,
 the run fails, but the old container is already gone. A new container that fails its
 health check keeps running and still answers. One that crashes on start restart-loops
-and answers nothing. There is no automatic rollback, so revert the commit.
+and answers nothing. A first start needs access to t3.codes and GitHub. There is
+no automatic rollback. Reverting a commit changes the sandbox configuration only.
 
 A deploy restarts the container only when the image or configuration changed. A
 restart interrupts running agents, and T3 Code resumes the threads it can.
@@ -44,29 +53,42 @@ nginx on this server is public. The port is published on loopback, and Tailscale
 Serve is the way in, like `svc:prowlarr` and `svc:torrent`. Don't publish it more
 widely: Docker-published ports bypass ufw.
 
-**Not root.** The container runs as `t3`, UID 10001, which no account on the server
+**Unprivileged user.** The container runs as `t3`, UID 10001, which no account on the server
 has, with `no-new-privileges` on. Agents run whatever they decide on, and this server
 doesn't remap container root, so escaping as root would mean root on the host. This
-protects the host, not the container's contents: agents share that user, so they can
-read the Codex login and everything else in the volumes.
+limits access to the host. Agents share that user, so they can read logins and
+modify the persisted executables, including T3 Code itself.
 
 **Never print the container's logs in CI.** T3 Code writes a live one-time pairing
 token to them at startup, and CI output is readable by anyone who can see the
 repository.
 
-**Volumes, not all of T3 home.** T3 Code installs itself under
-`/var/t3/home/runtime`. A volume there keeps the old release and hides the new one,
-so the first upgrade dies with `t3: not found`. These are what persist instead:
+**Persistent storage.** Both the launchers in `~/.local/bin` and the versions they
+select live on the home volume.
 
 | Volume | Mounted at | Holds |
 | --- | --- | --- |
-| `t3-code_userdata` | `/var/t3/home/userdata` | Threads, settings, paired sessions |
-| `t3-code_worktrees` | `/var/t3/home/worktrees` | Agent worktrees |
-| `t3-code_home` | `/home/t3` | Codex login, SSH keys, git config, `~/.local` |
+| `t3-code_home` | `/home/t3` | T3 Code, threads, pairings, worktrees, agents, logins, SSH keys and Git config |
 | `t3-code_workspace` | `/workspace` | Cloned projects |
 
-**Pinned versions.** The install step is a cached image layer, so an unpinned rebuild
-never picks up a new release. Pinned, every upgrade is a commit you can revert.
+### Migrating an existing server
+
+Use the normal `bin/deploy` flow for the first upgrade. Running `docker compose up`
+directly skips the migration and can create an empty T3 home. Back up the volumes
+first and allow space for a second copy of the user data and worktrees.
+
+After the build, `bin/migrate-home` stops T3 Code so the database is idle. It
+copies `t3-code_userdata` and `t3-code_worktrees` into `~/.t3/userdata` and
+`~/.t3/worktrees`. The originals stay intact. A symlink from `/var/t3/home`
+keeps old worktree paths working. Later deploys skip the copy.
+
+If a source volume is missing or `~/.t3` already exists without the migration
+marker, the deploy stops before replacing the service. Inspect the volumes before
+proceeding. If copying fails, fix the error and rerun the deploy. The old service
+stays stopped until you restart it or finish the migration.
+
+The old image supplied the Codex binary. [Install Codex](#installing-codex)
+once after migration if you use it. Existing credentials stay in `~/.codex`.
 
 ## Setup
 
@@ -114,15 +136,26 @@ gh run watch
 ssh stefan@stefanserver rm /tmp/setup-server
 ```
 
-Finally, sign in to Codex and pair a device.
+Finally, install the agents you want and pair a device.
 
-### Signing in to Codex
+### Installing Codex
+
+Open a shell as the regular container user, or use a T3 Code terminal.
 
 ```bash
-ssh -t stefan@stefanserver sudo docker exec -it t3-code codex login --device-auth
+ssh -t stefan@stefanserver sudo docker exec -it t3-code bash
 ```
 
-The login lands in `t3-code_home`, so it survives deploys.
+Inside the container, run the installer. Repeat it to update Codex.
+
+```bash
+curl -fsSL https://chatgpt.com/codex/install.sh | CODEX_NON_INTERACTIVE=1 sh
+codex --version
+codex login status
+```
+
+If you need to sign in, run `codex login --device-auth`. Both the install and
+the login survive deploys.
 
 ### Pairing a device
 
@@ -156,9 +189,6 @@ it's gone once a deploy replaces the container. Add anything you want to keep to
 `Dockerfile`. Don't run `t3` or `codex` in that root shell, because they could leave
 root-owned files in the volumes that the server can't then write to.
 
-Anything T3 Code downloads for itself under `/var/t3/home/tools` is on no volume, so
-it's lost with the container too.
-
 ## Known limits
 
 **Codex's sandbox doesn't work here.** It needs user namespaces, which Docker's
@@ -173,18 +203,20 @@ turns that sandbox off. That hasn't been tried here.
 
 ## Upgrading T3 Code
 
-Change `T3CODE_VERSION` or `CODEX_RELEASE` in the `Dockerfile` and merge. Current
-releases:
+Use the in-app server update or run the following from your Mac when agents
+are idle. The restart picks up the version selected by the launcher.
 
 ```bash
-gh release view -R pingdotgg/t3code --json tagName --jq .tagName
+ssh -t stefan@stefanserver sudo docker exec -it t3-code t3 update
+ssh -t stefan@stefanserver sudo docker exec t3-code t3 --version
+ssh -t stefan@stefanserver sudo docker restart t3-code
 ```
 
-An app newer than the server can refuse to connect until you do this. The in-app
-server update does not stick, because the next rebuild returns to the pinned version.
-
-Moving back to an older release can be blocked once a newer one has changed the
-database, so reverting an upgrade is not always clean.
+To choose a specific release, pass its version to `t3 update`. If an older updater
+downloads a release but leaves the launcher unchanged, rerun
+`curl -fsSL https://t3.codes/install.sh | sh` inside the container to select the
+latest stable release. Back up before upgrading. A newer database schema can
+prevent a downgrade.
 
 ## Tests
 
@@ -199,4 +231,6 @@ name, port, and volumes, and they clean up afterwards.
 
 Not backed up yet. To cover it, add a `services/t3-code.conf` to the
 [homelab](https://github.com/StefanMermans/homelab) repository and update its coverage
-table. `t3-code_userdata` and `t3-code_home` are the volumes that can't be recreated.
+table. Back up `t3-code_home` and `t3-code_workspace` together to keep sessions,
+credentials, worktrees and local changes. The old volumes only contain data from
+before the migration.

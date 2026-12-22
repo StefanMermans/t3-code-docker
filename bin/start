@@ -1,0 +1,9 @@
+#!/bin/bash
+set -euo pipefail
+
+launcher="$HOME/.local/bin/t3"
+if [ ! -x "$launcher" ]; then
+    curl -fsSL https://t3.codes/install.sh | sh
+fi
+
+exec "$launcher" "$@"

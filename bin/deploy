@@ -12,7 +12,8 @@
 set -euo pipefail
 
 readonly BRANCH=master
-readonly HEALTHY_TIMEOUT_SECONDS=120
+# A new home needs time to download and unpack T3 before the first health check passes.
+readonly HEALTHY_TIMEOUT_SECONDS=300
 readonly COMMIT_SHA_PATTERN='^[0-9a-f]{40}$'
 
 self=$(readlink -f "$0")
@@ -65,6 +66,7 @@ fi
 export BUILDX_NO_DEFAULT_ATTESTATIONS=1
 
 docker compose build --pull
+bin/migrate-home
 
 # The container's logs are deliberately not printed: T3 writes a live pairing token
 # to them at startup, and this output ends up in the Actions log.

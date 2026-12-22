@@ -1,12 +1,9 @@
 #!/usr/bin/env bash
 #
-# Boots the real image at the previous release, upgrades it in place, and checks
-# nothing was lost. This is the failure a volume on all of /var/t3/home causes:
-# t3 itself lives under runtime/ there, so the old copy in the volume hides the
-# new one and the container dies with "t3: not found".
+# Boot a clean sandbox, install an agent and update T3 inside it. Replacing the
+# container must keep both installs and the original server identity.
 set -euo pipefail
 
-readonly PREVIOUS_VERSION=0.1.6
 readonly TEST_PORT=37730
 readonly CONTAINER_UID=10001
 
@@ -35,9 +32,6 @@ environment_json() { curl -fsS "http://127.0.0.1:$TEST_PORT/.well-known/t3/envir
 
 session_json() { curl -fsS "$@" "http://127.0.0.1:$TEST_PORT/api/auth/session"; }
 
-pinned_version=$(sed -n 's/^ARG T3CODE_VERSION=//p' "$root/Dockerfile")
-pinned_codex=$(sed -n 's/^ARG CODEX_RELEASE=//p' "$root/Dockerfile")
-
 cleanup() { compose down --volumes --rmi local >/dev/null 2>&1 || true; }
 trap cleanup EXIT
 cleanup
@@ -49,11 +43,16 @@ assert_eq "compose.yml publishes on loopback and nowhere else" '["127.0.0.1"]' "
 # --pull on every build, as bin/deploy does. On Docker's classic image store, going
 # from a plain build to a --pull build changes the image ID once, which recreates
 # the container and says nothing about a real deploy.
-echo "first deploy, at $PREVIOUS_VERSION"
-compose build --quiet --pull --build-arg "T3CODE_VERSION=$PREVIOUS_VERSION"
-compose up -d --wait --wait-timeout 120
+echo "first deploy"
+compose build --quiet --pull
+assert_succeeds "the image has no T3 or Codex" compose run --rm --no-deps -T --entrypoint sh t3 \
+    -c '! command -v t3 && ! command -v codex'
+compose up -d --wait --wait-timeout 300
 assert_eq "turns healthy" healthy "$(health)"
-assert_eq "runs the previous release" "t3 v$PREVIOUS_VERSION" "$(running_version)"
+initial_version=$(running_version)
+assert_eq "bootstraps the requested release" "t3 v$(in_container printenv T3CODE_VERSION)" "$initial_version"
+assert_eq "launcher is on the home volume" /home/t3/.local/bin/t3 "$(in_container sh -c 'command -v t3')"
+assert_fails "Codex is optional" in_container sh -c 'command -v codex'
 
 echo "runs unprivileged"
 assert_eq "exec uses the t3 user" "$CONTAINER_UID" "$(in_container id -u)"
@@ -66,30 +65,38 @@ assert_contains "system packages can't be installed" "$(in_container apt-get ins
 environment_before=$(environment_json | sed -E 's/.*"environmentId":"([^"]+)".*/\1/')
 session_token=$(in_container t3 auth session issue --token-only --ttl 1h --label upgrade-test)
 in_container sh -c '
-    touch /home/t3/.marker /workspace/marker /var/t3/home/worktrees/marker
+    mkdir -p ~/.t3/worktrees
+    touch /home/t3/.marker /workspace/marker ~/.t3/worktrees/marker
     printf "#!/bin/sh\necho kept\n" > /home/t3/.local/bin/user-tool
     chmod +x /home/t3/.local/bin/user-tool
 '
 
-echo "upgrade to $pinned_version"
-compose build --quiet --pull
-compose up -d --wait --wait-timeout 120
+echo "install Codex and update T3 without rebuilding"
+in_container bash -eo pipefail -c 'curl -fsSL https://chatgpt.com/codex/install.sh | CODEX_NON_INTERACTIVE=1 sh'
+codex_version=$(in_container codex --version)
+assert_contains "Codex runs" "$codex_version" "codex-cli"
+in_container t3 update --yes
+updated_version=$(running_version)
+assert_contains "the updated T3 runs" "$updated_version" "t3 v"
+assert_fails "the selected version changed" test "$updated_version" = "$initial_version"
+compose up -d --wait --wait-timeout 120 --force-recreate
 assert_eq "turns healthy again" healthy "$(health)"
 assert_eq "bin/deploy can read that health" healthy "$(compose ps --format '{{.Health}}' t3)"
-assert_eq "runs the pinned release" "t3 v$pinned_version" "$(running_version)"
-assert_contains "runs the pinned codex" "$(in_container codex --version)" "$pinned_codex"
+assert_eq "the updated T3 survives recreation" "$updated_version" "$(running_version)"
+assert_eq "the server runs the updated version" "$updated_version" "t3 v$(environment_json | jq -er .serverVersion)"
+assert_eq "Codex survives recreation" "$codex_version" "$(in_container codex --version)"
 
 echo "state survives"
 assert_contains "environment id is unchanged" "$(environment_json)" "\"environmentId\":\"$environment_before\""
 assert_contains "apps see a stable name, not a container ID" "$(environment_json)" '"label":"stefanserver"'
-assert_eq "usage identity is unchanged" stefanserver "$(in_container cat /var/t3/home/usage-host-id)"
+assert_eq "usage identity is unchanged" stefanserver "$(in_container cat /home/t3/.t3/usage-host-id)"
 assert_contains "paired sessions still work" \
     "$(session_json -H "Authorization: Bearer $session_token")" '"authenticated":true'
 assert_contains "anonymous requests are still refused" "$(session_json)" '"authenticated":false'
 assert_succeeds "home is kept" in_container test -e /home/t3/.marker
 assert_eq "tools in ~/.local/bin are kept and on PATH" kept "$(in_container user-tool)"
 assert_succeeds "workspace is kept" in_container test -e /workspace/marker
-assert_succeeds "worktrees are kept" in_container test -e /var/t3/home/worktrees/marker
+assert_succeeds "worktrees are kept" in_container test -e /home/t3/.t3/worktrees/marker
 
 echo "a deploy that changes nothing"
 started_before=$(started_at)

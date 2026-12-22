@@ -21,6 +21,9 @@ echo "$*" >> "$DOCKER_CALLS"
 if [[ "$*" == "compose build"* ]]; then
     echo "${BUILDX_NO_DEFAULT_ATTESTATIONS:-unset}" > "$DOCKER_CALLS.attestations-off"
 fi
+if [[ "$*" == "compose config"* ]]; then
+    echo '{"name":"t3-code-test"}'
+fi
 if [ -n "${DOCKER_FAILS_ON:-}" ] && [[ "$*" == "$DOCKER_FAILS_ON"* ]]; then
     exit 1
 fi
@@ -55,7 +58,7 @@ new_fixture() {
     git init -q -b master "$seed"
     git -C "$seed" remote add origin "$origin"
     mkdir "$seed/bin"
-    cp "$root/bin/deploy" "$seed/bin/deploy"
+    cp "$root/bin/deploy" "$root/bin/migrate-home" "$seed/bin/"
     commit_on_origin "first"
     git clone -q "$origin" "$app"
 }
@@ -87,7 +90,9 @@ assert_eq "checkout reaches origin/master" \
     "$(git -C "$origin" rev-parse master)" "$(git -C "$app" rev-parse HEAD)"
 assert_eq "builds, waits for healthy, reports the version" \
     "compose build --pull
-compose up -d --wait --wait-timeout 120 --remove-orphans
+compose config --format json
+volume ls --format {{.Name}}
+compose up -d --wait --wait-timeout 300 --remove-orphans
 compose ps --format {{.Health}} t3
 compose exec -T t3 t3 --version" "$(docker_calls)"
 assert_contains "reports what is running" "$output" "running t3 v9.9.9"
@@ -216,6 +221,13 @@ new_fixture
 export DOCKER_FAILS_ON="compose build"
 run_deploy
 assert_eq "fails" 1 "$([ "$status" -ne 0 ] && echo 1 || echo 0)"
+assert_not_contains "never reaches up" "$(docker_calls)" "compose up"
+
+echo "a failed migration check cannot deploy an empty home"
+new_fixture
+export DOCKER_FAILS_ON="volume ls"
+run_deploy
+assert_eq "exits 1" 1 "$status"
 assert_not_contains "never reaches up" "$(docker_calls)" "compose up"
 
 echo "an unhealthy container fails the deploy"

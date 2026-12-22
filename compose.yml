@@ -25,17 +25,10 @@ services:
     working_dir: /workspace
 
     volumes:
-      # Never all of /var/t3/home: t3 is installed under runtime/ there, so a
-      # volume keeps the old release and hides the new one on every upgrade.
-      - userdata:/var/t3/home/userdata
-      - worktrees:/var/t3/home/worktrees
-      # Provider logins and anything installed in the home folder: ~/.codex, ~/.ssh,
-      # ~/.local, git config. System packages are not kept.
+      # T3 runtime, user data and worktrees, agent tools, logins and configuration.
       - home:/home/t3
       - workspace:/workspace
 
 volumes:
-  userdata:
-  worktrees:
   home:
   workspace:
